@@ -9,12 +9,12 @@ from gold_helper import *
 
 
 @dp.materialized_view(
-    name = "myfinancehub.new_gold.yearly_finance",
+    name = "myfinancehub.gold.yearly_finance",
     comment = "Income, expense and savings per year.",
     cluster_by = ["year"],
 )
 def yearly_finance():
-    df = spark.table("myfinancehub.new_silver.transactions")
+    df = spark.table("myfinancehub.silver.transactions")
     df = create_yearly_finance(df)
     df = df.withColumn("processedDate", current_timestamp())
 

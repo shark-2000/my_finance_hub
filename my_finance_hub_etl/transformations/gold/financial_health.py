@@ -9,12 +9,12 @@ from gold_helper import *
 
 
 @dp.materialized_view(
-    name = "myfinancehub.new_gold.financial_health",
+    name = "myfinancehub.gold.financial_health",
     comment = "Monthly financial health score, 0-100, with status band.",
     cluster_by = ["year", "month"],
 )
 def financial_health():
-    df = spark.table("myfinancehub.new_gold.monthly_finance")
+    df = spark.table("myfinancehub.gold.monthly_finance")
     df = create_financial_health(df)
     df = df.withColumn("processedDate", current_timestamp())
 

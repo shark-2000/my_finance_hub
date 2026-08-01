@@ -2,7 +2,7 @@ from pyspark import pipelines as dp
 from pyspark.sql.functions import *
 from datetime import datetime
 
-@dp.table(name = "myfinancehub.new_bronze.transactions")
+@dp.table(name = "myfinancehub.bronze.transactions")
 def bronze_transactions():
   now = datetime.now()
   date = now.strftime("%Y%m%d")

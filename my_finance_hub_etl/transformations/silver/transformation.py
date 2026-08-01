@@ -7,10 +7,10 @@ sys.path.append("/Workspace/Users/kebabhubdev@gmail.com/my_finance_hub_etl")
 
 from silver_helper import *
 
-@dp.table(name="myfinancehub.new_silver.transactions")
+@dp.table(name="myfinancehub.silver.transactions")
 
 def transactions():
-    df = spark.table("myfinancehub.new_bronze.transactions")
+    df = spark.table("myfinancehub.bronze.transactions")
     df = df.select("action", "trans_timestamp", "amount", "transaction_info")
     df = df.withColumn("amount",col("amount").cast("double"))
     df = split_ts(df)
