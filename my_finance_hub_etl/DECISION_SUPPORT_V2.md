@@ -1,59 +1,50 @@
-# MyFinanceHub decision support pilot (v2)
+# MyFinanceHub — PhonePe-only data platform
 
-## Why this is parallel
+This branch supersedes the previous dual-source pilot. Gmail is transport for the PhonePe statement CSV only; bank alert parsing and Gmail/PhonePe cross-source reconciliation are retired. The existing RAW bank files and deployed tables are not deleted by these source changes.
 
-The existing Gold reports and private application consume `myfinancehub.silver.transactions` and the established Gold contracts. This feature adds 1 Bronze stream, 2 Silver materialized views, and 5 Gold views without changing those contracts or deploying anything. The old Gold financial-health score is not evidence of complete financial health: missing credits can alter ratios, transfers may be misclassified, and general credits can be refunds or transfers.
+## Architecture
 
-## Execution
+PhonePe statement email → original and normalized volume → bronze.phonepe_transactions → silver.source_transactions_v2 → silver.transactions_v2 → silver.transactions (compatibility view) → existing Gold views and Gold actionable_insights.
 
-1. Verify that the combined Gmail + PhonePe RAW notebook succeeded and normalized files are in `/Volumes/myfinancehub/raw/phonepe_normalized`.
-2. In a test pipeline (or a controlled update of the existing pipeline), add the three new files under transformations. If using a separate pipeline, read the existing Bronze Gmail table as an external dataset; do NOT include its existing definition.
-3. Configure Spark session time zone `Asia/Kolkata`. Confirm permission to read the volumes and create tables in Bronze, Silver and Gold.
-4. Run a pipeline validation / dry run, then refresh the pilot datasets. Do not change production consumers until reconciliation checks pass.
-5. Run the queries below and compare a sample against bank and PhonePe statements. The baseline is provisional until bank statement coverage is established.
+PhonePe transaction IDs identify source events across overlapping statement exports. Original snapshots remain available, conflicting economic fields for the same ID are held out of financial metrics, and missing or malformed records are flagged. UPI references remain strings. Category labels are heuristic suggestions; unknown debits remain unclassified rather than assumed to be consumption.
 
-## Contracts
+## Cutover (not yet executed)
 
-| Dataset | Purpose |
-|---|---|
-| bronze.phonepe_transactions | All normalized statement snapshots; preserves IDs and amounts as text, source-file metadata |
-| silver.source_transactions_v2 | One latest observation per source event, quality and repeat counts |
-| silver.transactions_v2 | Exact one-to-one UPI reconciliation; retain unmatched events, hold ambiguous matches out of pilot metrics |
-| gold.monthly_cashflow_v2 | Observed credits/debits, identified salary, unclassified debits, observed net flow, review and coverage indicators |
-| gold.source_quality_v2 | Ingestion freshness, invalid events, repeated observations, missing references |
-| gold.category_spend_baseline_v2 | Completed-month comparison with prior three active category months |
-| gold.recurring_payment_candidates_v2 | Candidate recurring merchants, not verified subscriptions |
-| gold.actionable_insights | Reason, evidence, metric, comparison, priority, next action and confidence |
+1. Review the draft pull request. Confirm the PhonePe-only source limitation is acceptable: salary, SIP deductions, card/NEFT payments and balances are not necessarily represented.
+2. Save/clone current production tables or record their versions and pipeline settings before altering active datasets. Preserve historical bank data for rollback; do not delete the legacy RAW volume.
+3. Repoint the scheduled RAW job to raw_layer_gmail_phonepe.ipynb only. The old raw_layer_gmail_ext.ipynb source is retired in this branch. Run the RAW notebook, verify the normalized volume, and stop the old bank alert job.
+4. Validate the pipeline on a separate test target or staging environment first. The definitions contain fully qualified target names; for isolated testing change the catalog/schema names consistently (or use an isolated workspace). Configure Spark session timezone Asia/Kolkata.
+5. Confirm the existing pipeline includes the new Silver and Gold definitions, not solely a fixed list of old files. The existing bronze/ingestion.py path now defines the PhonePe stream. Refresh/rebuild the Silver and Gold datasets after validation, ensuring the compatibility Silver view has no retained bank rows. Lakeflow may mark removed datasets inactive; confirm retention before committing the production cutover.
+6. Verify compatibility with the existing FastAPI/Flutter UI. Legacy income, savings, ratio and health-score fields are NULL where unknown. The UI must show unavailable, not zero, and should use observed_credits and observed_debits for cash-flow metrics.
 
-## Acceptance queries (run in Databricks)
+## Gold tables
+
+- monthly_cashflow_v2: observed inflows, outflows, net flow, unclassified debits and repeat/review counts. Not salary, savings or net worth.
+- source_quality_v2: invalid/conflicting event counts and ingestion freshness.
+- category_spend_baseline_v2: compare completed months with prior observed active category months.
+- recurring_payment_candidates_v2: evidence of potentially recurring payments, not verified subscriptions.
+- actionable_insights: priority, evidence, suggested action, metric, coverage status.
+- Existing Gold table names are retained; recognized merchant category expense totals are partial and unknown credits are not recognized as income.
+
+## Acceptance queries
+
 ```sql
--- Must be empty: canonical source event duplicates.
-SELECT source, source_event_id, count(*) AS n
-FROM myfinancehub.silver.source_transactions_v2 GROUP BY ALL HAVING n>1;
+-- Must be empty
+SELECT source, count(*) FROM myfinancehub.silver.transactions
+WHERE source <> 'PHONEPE' GROUP BY source;
 
--- Must be empty: ambiguous rows included in metrics.
-SELECT count(*) AS violations
-FROM myfinancehub.silver.transactions_v2
-WHERE reconciliation_status='AMBIGUOUS' AND included_in_metrics HAVING count(*)>0;
+-- Must be empty
+SELECT source_event_id, count(*) FROM myfinancehub.silver.source_transactions_v2
+GROUP BY source_event_id HAVING count(*)>1;
 
--- Inspect quality and unmatched coverage.
+-- Verify data quality before interpreting metrics
 SELECT * FROM myfinancehub.gold.source_quality_v2;
-SELECT reconciliation_status, source, count(*) AS n, sum(amount) AS amount
-FROM myfinancehub.silver.transactions_v2 GROUP BY ALL;
-SELECT * FROM myfinancehub.gold.actionable_insights ORDER BY
-  CASE priority WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END, as_of_date DESC;
+SELECT * FROM myfinancehub.gold.monthly_cashflow_v2 ORDER BY month_start DESC;
+SELECT * FROM myfinancehub.gold.actionable_insights ORDER BY as_of_date DESC;
 ```
 
-Use synthetic data for development; never commit statements or credentials. A 12-digit UPI reference plus date, direction and amount is a conservative candidate key, not proof of account-level identity. Distinct valid references, transactions without references, missing records, app-specific transfers and unmatched duplicates still need reconciliation to bank statements. Observed net flow is not savings or net worth. Missing income does not mean zero income. The pilot does not infer investment balances, emergency-fund runway, loan obligations, or affordability.
+The 25% / INR 500 spending deviation and 10% recurrence tolerance are design defaults, not personal financial recommendations. For budget targets, actual salary, SIP, complete savings, net worth and cash runway, independent verified inputs are required.
 
-## Next iteration before cutover
+## Validation
 
-- Fix legacy Gmail same-day overwrites by publishing immutable per-run files, use a stable glob, then validate historical backfill and checkpoint behavior. This branch deliberately leaves that live ingestion unchanged.
-- Add account registry, verified bank statement coverage, explicit transfer pairing, refund matching, merchant aliases and human-reviewed transaction overrides. Do not equate third-party transfers with own-account transfers.
-- Add user-maintained monthly budget targets and recurring bill confirmations; calculate variance against those targets, not just historic spend. Add balances and liabilities only from verified records for runway and net worth.
-- After reconciliation, migrate existing Gold reports to the canonical ledger and expose actionable_insights in FastAPI / Flutter; retain existing column contracts.
-- The initial category increase threshold (25% and INR 500) and recurrence tolerance (10%) are configurable design defaults, not personal financial recommendations.
-
-## Validation status
-
-Python syntax checks and static source inspection only. Spark/Databricks integration, pipeline dependencies, timestamp parsing, source schema and real reconciliation must be tested in the workspace before merge or cutover.
+Python syntax checks are possible outside Databricks; live Spark SQL analysis, data quality, actual statement format, pipeline migration, and frontend compatibility must be verified in the workspace before merge/cutover.
