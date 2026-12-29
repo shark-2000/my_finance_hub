@@ -20,15 +20,15 @@ from pyspark.sql import functions as F
 
 # Bump this on every edit. Lets you confirm which copy of the module a
 # pipeline actually loaded:  print(gold_helper.__file__, HELPER_VERSION)
-HELPER_VERSION = "2026-08-01.1"
+HELPER_VERSION = "2026-12-30.phonepe-only"
 
 # ============================================================
 # CONFIGURATION
 # ============================================================
 
-SILVER_TABLE = "myfinancehub.new_silver.transactions"
+SILVER_TABLE = "myfinancehub.silver.transactions"
 
-GOLD_SCHEMA = "myfinancehub.new_gold"
+GOLD_SCHEMA = "myfinancehub.gold"
 
 GOLD_ENRICHED = f"{GOLD_SCHEMA}.transactions_enriched"
 GOLD_MONTHLY = f"{GOLD_SCHEMA}.monthly_finance"
@@ -74,7 +74,7 @@ def _pct(numerator: str, denominator: str):
         F.when(
             F.col(denominator) > 0,
             (F.col(numerator) / F.col(denominator)) * 100,
-        ).otherwise(0),
+        ).otherwise(F.lit(None).cast("double")),
         2,
     )
 
@@ -115,24 +115,25 @@ def add_date_parts(df: DataFrame, date_col: str = "txn_date") -> DataFrame:
 
 
 def add_finance_type(df: DataFrame) -> DataFrame:
-    """Tag each row as Transfer / Income / Expense / Unknown."""
+    """PhonePe credits are not confirmed income; only classified merchant debits are expenses."""
+    action = F.lower(F.col("action"))
     return df.withColumn(
         "finance_type",
-        F.when(F.col("svc_ctgr").isin(TRANSFER_CATEGORIES), "Transfer")
-        .when(F.lower(F.col("action")).contains("credit"), "Income")
-        .when(F.lower(F.col("action")).contains("debit"), "Expense")
+        F.when(action.contains("credit"), "Observed Credit")
+        .when(action.contains("debit") & F.col("svc_ctgr").isin(
+            ESSENTIAL_CATEGORIES + DISCRETIONARY_CATEGORIES), "Expense")
+        .when(action.contains("debit"), "Unclassified Outflow")
         .otherwise("Unknown"),
     )
 
 
 def add_spending_type(df: DataFrame) -> DataFrame:
-    """Tag each row as Essential / Discretionary / Transfer / Income / Other."""
     return df.withColumn(
         "spending_type",
-        F.when(F.col("svc_ctgr").isin(ESSENTIAL_CATEGORIES), "Essential")
-        .when(F.col("svc_ctgr").isin(DISCRETIONARY_CATEGORIES), "Discretionary")
-        .when(F.col("finance_type") == "Transfer", "Transfer")
-        .when(F.col("finance_type") == "Income", "Income")
+        F.when((F.col("finance_type") == "Expense") &
+               F.col("svc_ctgr").isin(ESSENTIAL_CATEGORIES), "Essential")
+        .when((F.col("finance_type") == "Expense") &
+              F.col("svc_ctgr").isin(DISCRETIONARY_CATEGORIES), "Discretionary")
         .otherwise("Other"),
     )
 
@@ -176,14 +177,16 @@ def create_monthly_finance(df: DataFrame) -> DataFrame:
     return (
         df.groupBy("year", "month", "month_name", "year_month")
         .agg(
-            _sum_where("finance_type", "Income").alias("total_income"),
+            F.lit(None).cast("double").alias("total_income"),
+            _sum_where("finance_type", "Observed Credit").alias("observed_credits"),
+            F.round(F.sum(F.when(F.lower(F.col("action")).contains("debit"), F.col("amount")).otherwise(0)), 2).alias("observed_debits"),
             _sum_where("finance_type", "Expense").alias("total_expense"),
             _sum_where("spending_type", "Essential").alias("essential_expense"),
             _sum_where("spending_type", "Discretionary").alias(
                 "discretionary_expense"
             ),
             F.count("*").alias("transaction_count"),
-        )
+        ).withColumn("coverage_status", F.lit("PHONEPE_ONLY"))
         .withColumn(
             "net_savings",
             F.round(F.col("total_income") - F.col("total_expense"), 2),
@@ -202,10 +205,12 @@ def create_quarterly_finance(df: DataFrame) -> DataFrame:
     return (
         df.groupBy("year", "quarter", "year_quarter")
         .agg(
-            _sum_where("finance_type", "Income").alias("total_income"),
+            F.lit(None).cast("double").alias("total_income"),
+            _sum_where("finance_type", "Observed Credit").alias("observed_credits"),
+            F.round(F.sum(F.when(F.lower(F.col("action")).contains("debit"), F.col("amount")).otherwise(0)), 2).alias("observed_debits"),
             _sum_where("finance_type", "Expense").alias("total_expense"),
             F.count("*").alias("transaction_count"),
-        )
+        ).withColumn("coverage_status", F.lit("PHONEPE_ONLY"))
         .withColumn(
             "net_savings",
             F.round(F.col("total_income") - F.col("total_expense"), 2),
@@ -221,10 +226,12 @@ def create_yearly_finance(df: DataFrame) -> DataFrame:
     return (
         df.groupBy("year")
         .agg(
-            _sum_where("finance_type", "Income").alias("total_income"),
+            F.lit(None).cast("double").alias("total_income"),
+            _sum_where("finance_type", "Observed Credit").alias("observed_credits"),
+            F.round(F.sum(F.when(F.lower(F.col("action")).contains("debit"), F.col("amount")).otherwise(0)), 2).alias("observed_debits"),
             _sum_where("finance_type", "Expense").alias("total_expense"),
             F.count("*").alias("transaction_count"),
-        )
+        ).withColumn("coverage_status", F.lit("PHONEPE_ONLY"))
         .withColumn(
             "net_savings",
             F.round(F.col("total_income") - F.col("total_expense"), 2),
@@ -266,65 +273,23 @@ def create_spending_trends(df: DataFrame) -> DataFrame:
     return df.groupBy(
         "txn_date", "year", "quarter", "month", "year_month", "svc_ctgr"
     ).agg(
-        _sum_where("finance_type", "Income").alias("total_income"),
+        F.lit(None).cast("double").alias("total_income"),
+            _sum_where("finance_type", "Observed Credit").alias("observed_credits"),
+            F.round(F.sum(F.when(F.lower(F.col("action")).contains("debit"), F.col("amount")).otherwise(0)), 2).alias("observed_debits"),
         _sum_where("finance_type", "Expense").alias("total_expense"),
         F.count("*").alias("transaction_count"),
     )
 
 
 def create_financial_health(df: DataFrame) -> DataFrame:
-    """Monthly financial health score, max 100.
-
-    Accepts the monthly_finance output, or raw/enriched transactions
-    (in which case the monthly rollup is computed first).
-
-        savings           40 pts
-        expense control   35 pts
-        spending control  25 pts
-    """
+    """Full financial health cannot be scored from PhonePe-only coverage."""
     if "savings_rate" not in df.columns:
         df = create_monthly_finance(df)
-
-    return (
-        df.withColumn(
-            "essential_ratio", _pct("essential_expense", "total_expense")
-        )
-        .withColumn(
-            "discretionary_ratio", _pct("discretionary_expense", "total_expense")
-        )
-        .withColumn(
-            "savings_score",
-            F.when(F.col("savings_rate") >= 30, 40)
-            .when(F.col("savings_rate") >= 20, 35)
-            .when(F.col("savings_rate") >= 10, 25)
-            .when(F.col("savings_rate") > 0, 15)
-            .otherwise(0),
-        )
-        .withColumn(
-            "expense_control_score",
-            F.when(F.col("expense_income_ratio") <= 50, 35)
-            .when(F.col("expense_income_ratio") <= 70, 25)
-            .when(F.col("expense_income_ratio") <= 90, 15)
-            .otherwise(5),
-        )
-        .withColumn(
-            "spending_control_score",
-            F.when(F.col("discretionary_ratio") <= 20, 25)
-            .when(F.col("discretionary_ratio") <= 30, 20)
-            .when(F.col("discretionary_ratio") <= 40, 10)
-            .otherwise(5),
-        )
-        .withColumn(
-            "financial_health_score",
-            F.col("savings_score")
-            + F.col("expense_control_score")
-            + F.col("spending_control_score"),
-        )
-        .withColumn(
-            "financial_health_status",
-            F.when(F.col("financial_health_score") >= 80, "Excellent")
-            .when(F.col("financial_health_score") >= 60, "Good")
-            .when(F.col("financial_health_score") >= 40, "Needs Attention")
-            .otherwise("Critical"),
-        )
+    result = (
+        df.withColumn("essential_ratio", _pct("essential_expense", "total_expense"))
+        .withColumn("discretionary_ratio", _pct("discretionary_expense", "total_expense"))
     )
+    for column in ("savings_score", "expense_control_score",
+                   "spending_control_score", "financial_health_score"):
+        result = result.withColumn(column, F.lit(None).cast("int"))
+    return result.withColumn("financial_health_status", F.lit("Insufficient coverage"))
