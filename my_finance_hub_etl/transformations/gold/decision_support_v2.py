@@ -1,4 +1,4 @@
-"""Decision-support pilot. Observed transactions are not a complete bank ledger."""
+"""Decision-support pilot. PhonePe-only observed transactions are not a complete bank ledger."""
 from pyspark import pipelines as dp
 
 @dp.materialized_view(name="myfinancehub.gold.monthly_cashflow_v2")
@@ -7,16 +7,16 @@ def monthly_cashflow_v2():
     SELECT date_trunc('MONTH',txn_date)::DATE AS month_start,
       sum(CASE WHEN included_in_metrics AND direction='credit' THEN amount ELSE 0 END) AS observed_credits,
       sum(CASE WHEN included_in_metrics AND direction='debit' THEN amount ELSE 0 END) AS observed_debits,
-      sum(CASE WHEN included_in_metrics AND category='Salary' THEN amount ELSE 0 END) AS identified_salary,
-      sum(CASE WHEN included_in_metrics AND direction='credit' AND category<>'Salary' THEN amount ELSE 0 END) AS other_credits,
+      cast(NULL AS DECIMAL(18,2)) AS identified_salary,
+      sum(CASE WHEN included_in_metrics AND direction='credit'  THEN amount ELSE 0 END) AS other_credits,
       sum(CASE WHEN included_in_metrics AND direction='debit' AND category='Unclassified' THEN amount ELSE 0 END) AS unclassified_debits,
       sum(CASE WHEN included_in_metrics THEN CASE WHEN direction='credit' THEN amount ELSE -amount END ELSE 0 END) AS observed_net_flow,
       count_if(included_in_metrics) AS included_transactions,
-      count_if(reconciliation_status='EXACT_UPI_MATCH') AS reconciled_transactions,
+      sum(CASE WHEN included_in_metrics THEN source_observation_count-1 ELSE 0 END) AS repeated_observations,
       count_if(NOT included_in_metrics) AS review_transactions,
       count(DISTINCT CASE WHEN included_in_metrics THEN txn_date END) AS days_with_observations,
       max(txn_date) AS latest_transaction_date,
-      'PARTIAL_UNTIL_BANK_RECONCILED' AS coverage_status
+      'PHONEPE_ONLY' AS coverage_status
     FROM myfinancehub.silver.transactions_v2
     GROUP BY date_trunc('MONTH',txn_date)::DATE
     """)
@@ -25,7 +25,8 @@ def monthly_cashflow_v2():
 def source_quality_v2():
     return spark.sql("""
     SELECT source, count(*) AS distinct_events,
-      count_if(quality_status='INVALID') AS invalid_events,
+      count_if(quality_status<>'VALID') AS invalid_events,
+      count_if(quality_status='CONFLICT') AS conflicting_events,
       sum(source_observation_count-1) AS repeated_observations,
       count_if(upi_reference IS NULL) AS missing_valid_upi_reference,
       max(observed_at) AS latest_ingestion,
@@ -89,10 +90,10 @@ def actionable_insights():
         'Invalid amounts, dates, directions or rescued CSV fields' AS evidence
       FROM myfinancehub.gold.source_quality_v2 WHERE invalid_events>0
       UNION ALL
-      SELECT 'RECONCILIATION', 'HIGH', 'Cross-source matches', month_start,
+      SELECT 'REVIEW_EVENTS', 'HIGH', 'Statement record conflicts or invalid rows', month_start,
         cast(review_transactions AS DOUBLE), cast(0 AS DOUBLE), 'events',
-        'Resolve ambiguous UPI matches before including them in totals',
-        'Ambiguous source events excluded from pilot cashflow'
+        'Review conflicting or invalid statement records before including them in totals',
+        'Invalid or conflicting source events excluded from observed cashflow'
       FROM myfinancehub.gold.monthly_cashflow_v2 WHERE review_transactions>0
       UNION ALL
       SELECT 'UNCATEGORIZED_OUTFLOW', 'MEDIUM', 'Unclassified debits', month_start,
@@ -115,6 +116,6 @@ def actionable_insights():
       FROM myfinancehub.gold.recurring_payment_candidates_v2
     )
     SELECT sha2(concat_ws('|',insight_type,subject,cast(as_of_date AS STRING)),256) AS insight_id,
-      *, 'PROVISIONAL_COVERAGE' AS confidence_status
+      *, 'PHONEPE_ONLY' AS confidence_status
     FROM insights
     """)
