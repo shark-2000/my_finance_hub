@@ -1,21 +1,17 @@
+"""Compatibility view for existing Gold contracts; PhonePe is the sole source."""
 from pyspark import pipelines as dp
-from pyspark.sql.functions import *
 
-import sys
-
-sys.path.append("/Workspace/Users/kebabhubdev@gmail.com/my_finance_hub_etl")
-
-from silver_helper import *
-
-@dp.table(name="myfinancehub.silver.transactions")
-
+@dp.materialized_view(name="myfinancehub.silver.transactions")
 def transactions():
-    df = spark.table("myfinancehub.bronze.transactions")
-    df = df.select("action", "trans_timestamp", "amount", "transaction_info")
-    df = df.withColumn("amount",col("amount").cast("double"))
-    df = split_ts(df)
-    df = update_salary_details(df)
-    df = add_service_category(df)
-    df = df.withColumn("processedDate", current_timestamp())
- 
-    return df
+    return spark.sql("""
+    SELECT CASE WHEN direction='credit' THEN 'credited' ELSE 'debited' END AS action,
+      amount, description AS transaction_info, txn_date,
+      date_format(txn_timestamp,'HH:mm:ss') AS txn_time,
+      source_event_id AS txn_id, merchant AS txn_svc,
+      CASE category WHEN 'Food delivery' THEN 'Food'
+        WHEN 'Groceries' THEN 'Grocery' WHEN 'Transport' THEN 'Travel'
+        ELSE category END AS svc_ctgr,
+      source, upi_reference, instrument, 'PHONEPE_ONLY' AS coverage_status,
+      current_timestamp() AS processedDate
+    FROM myfinancehub.silver.transactions_v2 WHERE included_in_metrics
+    """)
