@@ -3,17 +3,24 @@ from pyspark import pipelines as dp
 
 @dp.materialized_view(name="myfinancehub.silver.source_transactions_v2")
 def source_transactions_v2():
-    return spark.sql("""
-    WITH parsed AS (
+    return spark.sql(r"""
+    WITH normalized AS (
+      SELECT *,
+        trim(regexp_replace(concat(transaction_date, ' ', transaction_time),
+          r'[\s\p{Z}\uFEFF]+', ' ')) AS timestamp_text
+      FROM myfinancehub.bronze.phonepe_transactions
+    ), parsed AS (
       SELECT 'PHONEPE' AS source,
         coalesce(nullif(trim(transaction_id),''),
           sha2(to_json(named_struct('date',transaction_date,'time',transaction_time,
             'detail',transaction_details,'ref',upi_reference,'amount',amount)),256)) AS source_event_id,
         nullif(trim(transaction_id),'') AS phonepe_id,
-        coalesce(try_cast(concat(trim(transaction_date),' ',trim(transaction_time)) AS TIMESTAMP),
-          try_to_timestamp(concat(trim(transaction_date),' ',trim(transaction_time)), 'dd-MM-yyyy HH:mm'),
-          try_to_timestamp(concat(trim(transaction_date),' ',trim(transaction_time)), 'dd MMM yyyy HH:mm'),
-          try_to_timestamp(concat(trim(transaction_date),' ',trim(transaction_time)), 'dd/MM/yyyy HH:mm')) AS txn_timestamp,
+        coalesce(try_to_timestamp(timestamp_text, 'yyyy-MM-dd HH:mm'),
+          try_to_timestamp(timestamp_text, 'yyyy-MM-dd HH:mm:ss'),
+          try_cast(timestamp_text AS TIMESTAMP),
+          try_to_timestamp(timestamp_text, 'dd-MM-yyyy HH:mm'),
+          try_to_timestamp(timestamp_text, 'dd MMM yyyy HH:mm'),
+          try_to_timestamp(timestamp_text, 'dd/MM/yyyy HH:mm')) AS txn_timestamp,
         trim(transaction_details) AS description,
         trim(upi_reference) AS raw_upi_reference,
         trim(regexp_replace(transaction_details, '(?i)^(paid to|received from|payment to) +', '')) AS merchant,
@@ -22,7 +29,7 @@ def source_transactions_v2():
              WHEN lower(transaction_type) LIKE '%debit%' THEN 'debit' ELSE 'unknown' END AS direction,
         try_cast(replace(cast(amount AS STRING),',','') AS DECIMAL(18,2)) AS amount,
         source_file, source_modified_at AS observed_at, _rescued_data AS rescued_data
-      FROM myfinancehub.bronze.phonepe_transactions
+      FROM normalized
     ), counted AS (
       SELECT source_event_id, count(*) AS source_observation_count,
         count(DISTINCT sha2(to_json(named_struct('ts',txn_timestamp,'direction',direction,
